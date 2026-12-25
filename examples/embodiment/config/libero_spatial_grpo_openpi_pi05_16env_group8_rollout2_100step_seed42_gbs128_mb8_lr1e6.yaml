@@ -37,6 +37,8 @@ algorithm:
   reward_coef: 1.0
   reward_type: chunk_level
   logprob_type: chunk_level
+  # With action_level logprobs, use 1.0 for uniform or 0.8 for decayed weights.
+  chunk_decay_eta: null
   entropy_type: token_level
   update_epoch: 4
   adv_type: grpo

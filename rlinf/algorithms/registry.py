@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
 from functools import wraps
 from typing import Callable, Optional
 
@@ -74,6 +75,26 @@ def get_policy_loss(name: str):
     return LOSS_REGISTRY[name]
 
 
+def validate_chunk_decay(task_type: str, algorithm: Mapping[str, object]) -> None:
+    """Validate the opt-in objective before preprocessing consumes both granularities."""
+    eta = algorithm.get("chunk_decay_eta")
+    if eta is None:
+        return
+    if isinstance(eta, bool) or not isinstance(eta, (int, float)) or not 0 < eta <= 1:
+        raise ValueError("chunk_decay_eta must be a number in (0, 1].")
+    if (
+        task_type != "embodied"
+        or algorithm.get("adv_type") != "grpo"
+        or algorithm.get("loss_type") != "actor"
+        or algorithm.get("reward_type") != "chunk_level"
+        or algorithm.get("logprob_type") != "action_level"
+    ):
+        raise ValueError(
+            "chunk_decay_eta requires embodied GRPO (adv_type=grpo, loss_type=actor, "
+            "reward_type=chunk_level, logprob_type=action_level)."
+        )
+
+
 def policy_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Unified actor loss entry.
@@ -82,6 +103,8 @@ def policy_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     loss_fn = get_policy_loss(loss_type)
 
     task_type = kwargs["task_type"]
+    if kwargs.get("chunk_decay_eta") is not None:
+        validate_chunk_decay(task_type, kwargs)
     if task_type == "embodied":
         kwargs = preprocess_loss_inputs(**kwargs)
 

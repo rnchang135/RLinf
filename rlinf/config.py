@@ -1289,6 +1289,21 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     OmegaConf.set_struct(cfg, True)
 
+    if OmegaConf.select(cfg, "algorithm.chunk_decay_eta") is not None:
+        from rlinf.algorithms.registry import validate_chunk_decay
+
+        validate_chunk_decay(cfg.runner.task_type, cfg.algorithm)
+        if (
+            cfg.runner.get("only_eval", False)
+            or cfg.runner.get("use_training_pipeline", False)
+            or cfg.env.train.auto_reset
+            or cfg.env.train.ignore_terminations
+        ):
+            raise ValueError(
+                "chunk_decay_eta requires non-pipelined training with "
+                "auto_reset=false and ignore_terminations=false."
+            )
+
     with open_dict(cfg):
         cfg.runner.per_worker_log = cfg.runner.get("per_worker_log", False)
         cfg.runner.per_worker_log_path = None

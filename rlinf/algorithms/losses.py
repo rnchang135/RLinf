@@ -179,6 +179,7 @@ def compute_ppo_actor_loss(
     clip_log_ratio_min: Optional[float] = None,
     clip_log_ratio_max: Optional[float] = None,
     fast_path_zero_loss_mask: Optional[bool] = False,
+    _chunk_weights: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -194,10 +195,13 @@ def compute_ppo_actor_loss(
         clip_ratio_c (Optional[float], optional): Optional clipping coefficient. Defaults to None.
         loss_agg_func (callable, optional): Aggregation function (e.g., masked_mean). Defaults to None.
         max_episode_steps (Optional[int], optional): Max episode length for normalization. Defaults to None.
+        _chunk_weights: Normalized execution-step weights supplied by embodied GRPO.
 
     Returns:
         Tuple[torch.Tensor, Dict]: (actor_loss, metrics_dict)
     """
+    if kwargs.get("chunk_decay_eta") is not None:
+        raise ValueError("chunk_decay_eta is only supported by the GRPO actor loss.")
     if fast_path_zero_loss_mask and (
         loss_mask is not None and loss_mask[0].sum() == 0.0
     ):
@@ -236,9 +240,16 @@ def compute_ppo_actor_loss(
         "advantages must be float32 to keep numerical stability"
     )
 
-    loss_mask_count = loss_mask.count_nonzero() or 1
-    # For numerical stability.
     log_ratio = logprobs - old_logprobs
+    loss_mask_for_metrics = loss_mask
+    if _chunk_weights is not None:
+        # Count actions for diagnostics, but keep the original block mask for loss.
+        loss_mask_for_metrics = loss_mask.expand_as(log_ratio)
+        if not (torch.isfinite(log_ratio).all() & torch.isfinite(advantages).all()):
+            raise FloatingPointError("Non-finite GRPO log ratio or advantage.")
+        # Avoid exp overflow in discarded rows, including its backward pass.
+        log_ratio = log_ratio.masked_fill(~loss_mask, 0.0)
+    loss_mask_count = loss_mask_for_metrics.count_nonzero() or 1
     if clip_log_ratio_min is not None:
         log_ratio = torch.clamp(log_ratio, min=clip_log_ratio_min)
     if clip_log_ratio_max is not None:
@@ -261,12 +272,20 @@ def compute_ppo_actor_loss(
     else:
         dual_clip_mask = torch.zeros_like(clip_mask)
 
+    if _chunk_weights is not None:
+        # [b, H] -> [b, 1], aligned with both the block mask and length ratio.
+        policy_loss = (policy_loss * _chunk_weights).sum(dim=-1, keepdim=True)
+
     metric_policy_loss_abs = loss_agg_func(
         policy_loss.abs(), loss_mask, loss_mask_ratio
     )
     policy_loss = loss_agg_func(
         policy_loss, loss_mask, loss_mask_ratio
     )  # default max_episode_steps is None
+    if _chunk_weights is not None and not (
+        torch.isfinite(ratio).all() & torch.isfinite(metric_policy_loss_abs)
+    ):
+        raise FloatingPointError("Non-finite GRPO ratio or weighted policy loss.")
 
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
     dual_clip_mask = (dual_clip_mask * loss_mask).bool()
@@ -280,7 +299,6 @@ def compute_ppo_actor_loss(
         policy_loss = torch.tensor(0.0, device=policy_loss.device)
 
     # Compile metrics for logging
-    loss_mask_for_metrics = loss_mask
     ratio_for_metrics = ratio.detach()
     ratio_abs_for_metrics = (ratio - 1).abs().detach()
     clipped_ratio_for_metrics = clipped_ratio.detach()
@@ -446,6 +464,8 @@ def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
         clip_ratio_high (float): Upper clipping ratio for PPO
         clip_ratio_low (float): Lower clipping ratio for PPO
         loss_mask (Optional[torch.Tensor]): Mask tensor of shape to apply to the loss
+        chunk_decay_eta: Optional geometric decay over executed actions, applied
+            after clipping. A value of 1 enables uniform action weighting.
 
     Returns:
         Tuple[torch.Tensor, Dict]: Policy gradient loss and metrics dictionary containing:
@@ -454,6 +474,45 @@ def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
             - actor/clip_fraction: Fraction of clipped policy gradient loss
             - actor/ppo_kl: Approximate KL divergence
     """
+    eta = kwargs.pop("chunk_decay_eta", None)
+    if eta is not None:
+        logprobs = kwargs["logprobs"]
+        mask = kwargs.get("loss_mask")
+        lengths = kwargs.get("loss_mask_sum")
+        horizon = kwargs.get("max_episode_steps")
+        if (
+            logprobs.ndim != 2
+            or not logprobs.numel()
+            or kwargs["old_logprobs"].shape != logprobs.shape
+            or mask is None
+            or mask.dtype != torch.bool
+            or mask.shape != (logprobs.shape[0], 1)
+            or kwargs["advantages"].shape != mask.shape
+            or lengths is None
+            or lengths.shape != mask.shape
+        ):
+            raise ValueError(
+                "chunk_decay_eta requires [b, H] logprobs and [b, 1] advantages, "
+                "boolean loss_mask and per-trajectory loss_mask_sum."
+            )
+        if (
+            not isinstance(horizon, int)
+            or isinstance(horizon, bool)
+            or horizon <= 0
+            or lengths.dtype == torch.bool
+            or not (
+                (lengths > 0) & (lengths <= horizon) & (lengths == lengths.long())
+            ).all()
+        ):
+            raise ValueError(
+                "chunk_decay_eta requires integer 0 < loss_mask_sum <= max_episode_steps."
+            )
+        steps = torch.arange(
+            logprobs.shape[1], device=logprobs.device, dtype=logprobs.dtype
+        )
+        weights = eta**steps
+        kwargs["_chunk_weights"] = weights / weights.sum()
+
     metrics_data = {}
     actor_loss, actor_metrics_data = compute_ppo_actor_loss(**kwargs)
     metrics_data.update(actor_metrics_data)

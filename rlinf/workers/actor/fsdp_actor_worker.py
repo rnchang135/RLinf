@@ -1448,6 +1448,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
         }
 
+        eta = self.cfg.algorithm.get("chunk_decay_eta")
+        if eta is not None:
+            loss_kwargs.update(
+                chunk_decay_eta=eta, adv_type=self.cfg.algorithm.adv_type
+            )
+
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.GR00T_N1D6,
             SupportedModel.GR00T_N1D7,
